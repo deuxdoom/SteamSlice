@@ -26,6 +26,7 @@ def main():
     target = ROOT / "dist" / name
     # 사용자 설정·결과·시험 로그가 배포 파일에 들어가지 않도록 exe와 bin만 포장한다.
     files = [app / updater.EXE_NAME, *sorted(p for p in (app / "bin").rglob("*") if p.is_file())]
+    updater.check_payload({path.relative_to(app).as_posix() for path in files if path.stat().st_size > 0})
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
         for path in files:
             archive.write(path, "SteamSlice/" + path.relative_to(app).as_posix())

@@ -51,6 +51,35 @@ class CapacityTests(unittest.TestCase):
         self.assertLess(stages.index("자르기 (2회차, 압축 200)"), stages.index("자르기 (3회차, 압축 200, 128색)"))
         self.assertTrue(all(size <= 160_000 for size in result.sizes))
 
+    def test_parts_match_each_frame_across_four_window_gaps(self):
+        # 가로로 움직이는 무늬가 경계의 어느 픽셀에서 잘렸는지 모든 행에서 비교한다.
+        raw = self.root / "moving.rgb"
+        source = self.root / "moving.gif"
+        raw.write_bytes(b"".join(bytes((((x - 13 * t) % 61) * 4, y * 128, 0))
+                                 for t in range(3) for y in range(2) for x in range(956)))
+        code, _, err = video._run(["-loglevel", "error", "-f", "rawvideo", "-pixel_format", "rgb24",
+                                   "-video_size", "956x2", "-framerate", "10", "-i", str(raw),
+                                   "-lavfi", "split[a][b];[a]palettegen[p];[b][p]paletteuse", "-y", str(source)])
+        self.assertEqual(code, 0, err)
+        def decode(path):
+            code, pixels, err = video._run(["-loglevel", "error", "-i", str(path), "-f", "rawvideo",
+                                            "-pix_fmt", "rgb24", "-"])
+            self.assertEqual(code, 0, err)
+            return pixels
+
+        original = decode(source)
+        self.assertEqual(len(original), 3 * 2 * 956 * 3)
+        result = core.run(str(source), str(self.root / "moving"), lossy_start=0)
+        self.assertEqual(len(result.files), 5)
+        for i, filename in enumerate(result.files):
+            self.assertEqual(Path(filename).name, f"moving_{i + 1}.gif")
+            self.assertEqual(core.frame_delays(filename), [10, 10, 10])
+            decoded = self.root / "decode.gif"
+            decoded.write_bytes(Path(filename).read_bytes()[:-1] + b";")
+            left = i * (188 + 4)
+            expected = b"".join(original[(row * 956 + left) * 3:(row * 956 + left + 188) * 3] for row in range(6))
+            self.assertEqual(decode(decoded), expected)
+
     def test_frame_reduction_keeps_all_slice_durations(self):
         with patch.object(core, "SIZE_LIMIT", 30_000):
             result = core.run(str(self.source), str(self.root / "frames"), lossy_start=200)
@@ -91,6 +120,21 @@ class CapacityTests(unittest.TestCase):
         core.thin_frames(str(source), delays, 4, target, threading.Event())
         self.assertEqual(core.frame_delays(target), [9, 65535, 15])
         self.assertEqual(core.probe(target)[3], sum(delays) * 10)
+
+    def test_gif_comment_is_not_frame_metadata(self):
+        source = self.root / "comment.gif"
+        tiny_gif(source, [5, 0, 5])
+        raw = source.read_bytes()
+        comment = b"delay 1000.00s + image #47"
+        source.write_bytes(raw[:19] + b"!\xfe" + bytes([len(comment)]) + comment + b"\x00" + raw[19:])
+        self.assertEqual(core.probe(str(source)), (1, 1, 3, 100))
+        self.assertEqual(core.frame_delays(str(source)), [5, 0, 5])
+        for step, delays in ((0, [5]), (2, [65536])):
+            with self.assertRaises(core.SliceError):
+                core.thin_frames(str(source), delays, step, str(self.root / "bad.gif"), threading.Event())
+        for size in ((0, 100), (1, 200)):
+            with self.assertRaises(core.SliceError):
+                core.plan(*size)
 
     def test_long_selection_uses_multiple_chunks(self):
         source = self.root / "long.gif"

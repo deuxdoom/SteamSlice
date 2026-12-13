@@ -2,6 +2,7 @@
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -61,7 +62,11 @@ class Result:
 
 
 def plan(width, height):
+    if width <= 0 or height <= 0:
+        raise SliceError("원본 크기가 올바르지 않습니다. 다른 파일을 선택해 주세요.")
     total_h = max(1, height * TOTAL_W // width)
+    if total_h > 65535:
+        raise SliceError("결과 높이가 GIF의 최대 높이 65,535px을 넘습니다. 원본의 가로 비율을 늘려 주세요.")
     lefts = [i * (SLICE_W + GAP) for i in range(N)]
     return Plan(TOTAL_W, total_h, lefts, width < TOTAL_W)
 
@@ -99,13 +104,14 @@ class _Job:
 
     def __init__(self, args, src, dst=None):
         self.err = None
+        executable = gifsicle_path()
         try:
             with ExitStack() as stack:
                 fin = stack.enter_context(open(src, "rb"))
                 fout = stack.enter_context(open(dst, "wb")) if dst else None
                 # 경고가 많아도 파이프가 차서 멈추지 않도록 파일로 받는다.
                 self.err = open(dst + ".err", "w+b") if dst else None
-                self.proc = subprocess.Popen([gifsicle_path(), *args], stdin=fin,
+                self.proc = subprocess.Popen([executable, *args], stdin=fin,
                                              stdout=fout if fout else subprocess.PIPE,
                                              stderr=self.err if self.err else subprocess.PIPE,
                                              creationflags=_NO_WINDOW)
@@ -166,26 +172,33 @@ def _info_text(path, cancel=None):
     return out.decode("utf-8", "replace")
 
 
+def _parse_info(text: str) -> tuple[int, int, list[int]]:
+    # 주석·이미지 이름 안의 'delay'와 '+ image'는 프레임 정보가 아니다.
+    m_n = re.search(r"^\* .*? (\d+) images?\b", text, re.MULTILINE)
+    m_s = re.search(r"^  logical screen (\d+)x(\d+)", text, re.MULTILINE)
+    images = re.split(r"^  \+ image #\d+\b", text, flags=re.MULTILINE)[1:]
+    if not m_n or not m_s or not images or len(images) != int(m_n[1]):
+        raise SliceError("GIF 파일이 아니거나 손상된 파일입니다. 다른 파일을 선택해 주세요.")
+    delay = re.compile(r"^    (?:disposal \S+ )?delay (\d+(?:\.\d+)?)s\b", re.MULTILINE)
+    delays = [round(float(m[1]) * 100) if (m := delay.search(image)) else 0 for image in images]
+    return int(m_s[1]), int(m_s[2]), delays
+
+
 def probe(path, cancel=None):
     """(폭, 높이, 프레임 수, 총 재생 시간 ms)을 반환한다."""
-    text = _info_text(path, cancel)
-    m_n = re.search(r"(\d+) images?", text)
-    m_s = re.search(r"logical screen (\d+)x(\d+)", text)
-    if not m_n or not m_s:
-        raise SliceError("GIF 파일이 아니거나 손상된 파일입니다. 다른 파일을 선택해 주세요.")
-    total = sum(round(float(d) * 1000) for d in re.findall(r"delay ([\d.]+)s", text))
-    return int(m_s.group(1)), int(m_s.group(2)), int(m_n.group(1)), total
+    width, height, delays = _parse_info(_info_text(path, cancel))
+    return width, height, len(delays), sum(delays) * 10
 
 
 def frame_delays(path, cancel=None) -> list[int]:
     """Gifsicle이 읽은 프레임별 간격을 1/100초 단위로 반환한다. 간격이 없으면 0이다."""
-    images = re.split(r"\+ image #\d+\b", _info_text(path, cancel))[1:]
-    return [round(float(m.group(1)) * 100) if (m := re.search(r"delay ([\d.]+)s", image)) else 0
-            for image in images]
+    return _parse_info(_info_text(path, cancel))[2]
 
 
 def thin_frames(expanded, delays: list[int], step: int, dst, cancel):
     """합성된 전체 프레임에서 일부를 고르고 생략 구간의 시간을 합친다."""
+    if step < 1 or not delays or any(d < 0 or d > 65535 for d in delays):
+        raise SliceError("GIF 프레임 간격이 올바르지 않아 감축할 수 없습니다.")
     selections: list[tuple[int, int]] = []
     start = 0
     while start < len(delays):
@@ -260,12 +273,27 @@ def default_out_dir(src, clip=None):
     return os.path.join(output_root(), stem_for(src, clip) + "_steam")
 
 
+def part_paths(out_dir, stem) -> list[str]:
+    return [os.path.join(out_dir, f"{stem}_{i + 1}.gif") for i in range(N)]
+
+
+def existing_part(path: str) -> bool:
+    """폴더나 링크를 결과로 간주해 백업 폴더와 함께 삭제하지 않는다."""
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(mode):
+        raise SliceError(f"결과 파일 이름과 같은 폴더나 링크가 있습니다. 저장 위치를 변경해 주세요. {path}")
+    return True
+
+
 def save_parts(parts, out_dir, stem, cancel):
     """같은 드라이브에서 교체하고, 저장 실패 시 기존 결과 다섯 개를 복원한다."""
     staging = None
     installed = []
     backups = []
-    files = [os.path.join(out_dir, f"{stem}_{i + 1}.gif") for i in range(N)]
+    files = part_paths(out_dir, stem)
     try:
         os.makedirs(out_dir, exist_ok=True)
         staging = tempfile.mkdtemp(prefix=".steamslice_", dir=out_dir)
@@ -274,14 +302,14 @@ def save_parts(parts, out_dir, stem, cancel):
             shutil.copy2(part, os.path.join(staging, f"new_{i}.gif"))
         for i, dst in enumerate(files):
             check_cancel(cancel)
-            if os.path.exists(dst):
+            if existing_part(dst):
                 old = os.path.join(staging, f"old_{i}.gif")
                 os.replace(dst, old)
                 backups.append((dst, old))
             os.replace(os.path.join(staging, f"new_{i}.gif"), dst)
             installed.append(dst)
         return files
-    except (OSError, Cancelled) as exc:
+    except (OSError, Cancelled, SliceError) as exc:
         try:
             for dst in reversed(installed):
                 os.remove(dst)
@@ -292,7 +320,7 @@ def save_parts(parts, out_dir, stem, cancel):
             recovery = staging
             staging = None
             raise SliceError(f"저장에 실패했습니다. 기존 파일 백업을 확인해 주세요: {recovery} ({rollback_error})") from exc
-        if isinstance(exc, Cancelled):
+        if isinstance(exc, (Cancelled, SliceError)):
             raise
         raise SliceError(f"저장 위치에 파일을 쓸 수 없습니다. 저장 위치를 변경해 주세요: {out_dir} ({exc.strerror})") from exc
     finally:
@@ -316,8 +344,11 @@ def run(src, out_dir=None, on_progress=None, cancel=None, lossy_start=LOSSY_STAR
     info = None
     if is_video:
         info = video.probe(src, cancel)
-        clip = clip or (0.0, min(info.duration, video.MAX_CLIP_SECONDS), video.DEFAULT_FPS)
-        video.check_clip(info, clip[0], clip[1])
+        start, end, fps = clip or (0.0, None, video.DEFAULT_FPS)
+        if end is None:
+            end = min(info.duration, start + video.MAX_CLIP_SECONDS)
+        video.check_clip(info, start, end)
+        clip = (start, end, fps)
         width, height, frames, total_ms = info.width, info.height, 0, 0
     else:
         clip = None

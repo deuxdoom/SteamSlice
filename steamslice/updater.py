@@ -158,6 +158,18 @@ def download(release: Release, target: Path, cancel: threading.Event,
         raise
 
 
+def check_payload(members: set[str]) -> None:
+    """빌드와 업데이트에서 실제로 설치할 비어 있지 않은 파일만 검사한다."""
+    required = {EXE_NAME, "bin/gifsicle.exe", "bin/ffmpeg.exe", "bin/LICENSE", "bin/THIRD_PARTY_NOTICES.md"}
+    missing = required - members
+    if not any(re.fullmatch(r"bin/python3\d+\.dll", name) for name in members):
+        missing.add("python3*.dll")
+    if not any(name.startswith("bin/") and name.endswith("/imageformats/qjpeg.dll") for name in members):
+        missing.add("qjpeg.dll")
+    if missing:
+        raise UpdateError("배포 파일이 없거나 비어 있습니다. " + ", ".join(sorted(missing)))
+
+
 def extract(package: Path, destination: Path, cancel: threading.Event) -> None:
     """정해진 exe/bin만 추출한다. Windows 경로 탈출·링크·중복·과도한 압축은 거부한다."""
     with zipfile.ZipFile(package) as archive:
@@ -174,16 +186,12 @@ def extract(package: Path, destination: Path, cancel: threading.Event) -> None:
                 raise UpdateError("안전하지 않은 ZIP 경로입니다.")
             seen.add(name.lower())
         roots = ["", "SteamSlice/"]
-        root = next((r for r in roots if r + EXE_NAME in seen
-                     or (r + EXE_NAME).lower() in seen), None)
+        root = next((r for r in roots if (r + EXE_NAME).lower() in seen), None)
         if root is None:
             raise UpdateError("ZIP에 SteamSlice.exe가 없습니다.")
         selected = [(info, info.filename.replace("\\", "/")[len(root):]) for info in infos
                     if info.filename.replace("\\", "/").startswith(root)]
-        members = {name.lower() for _, name in selected}
-        required = {"bin/gifsicle.exe", "bin/ffmpeg.exe"}
-        if not required.issubset(members) or not any(re.fullmatch(r"bin/python3\d+\.dll", name) for name in members):
-            raise UpdateError("ZIP에 필요한 실행 라이브러리가 없습니다.")
+        check_payload({name for info, name in selected if not info.is_dir() and info.file_size > 0})
         for info, relative in selected:
             core.check_cancel(cancel)
             if relative != EXE_NAME and not relative.startswith("bin/"):
@@ -252,13 +260,29 @@ def previous_result() -> str:
     work = Path(core.app_dir()) / WORK_NAME
     if not work.exists():
         return ""
+    backup = work / "backup"
+    result_path = work / "result.json"
+    warning = "이전 업데이트가 중단되었습니다. update-workspace/backup의 기존 파일을 확인해 주세요."
     try:
-        result = json.loads((work / "result.json").read_text(encoding="utf-8"))
-        message = "업데이트를 완료했습니다." if result.get("ok") else "업데이트를 적용하지 못해 이전 버전으로 복원했습니다. " + str(result.get("error", ""))
+        known = {"new", "backup", "result.json", "package.zip"}
+        if (not work.is_dir() or work.is_symlink() or work.is_junction()
+                or any(path.name not in known for path in work.iterdir())):
+            return "업데이트 작업 경로에 다른 파일이 있습니다. update-workspace를 확인해 주세요."
+        if not result_path.exists():
+            if backup.exists():
+                return warning
+            # 재시작 직후 업데이터가 사용 중이던 new 안의 파일만 남을 수 있다.
+            if not any(work.iterdir()) or (work / "package.zip").is_file() or (work / "new" / EXE_NAME).is_file():
+                shutil.rmtree(work)
+                return "이전 업데이트의 임시 파일을 정리했습니다."
+            return "이전 업데이트의 작업 폴더를 확인해 주세요. update-workspace"
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        if not isinstance(result, dict) or not isinstance(result.get("ok"), bool):
+            raise ValueError("업데이트 결과 형식 오류")
+        if not result["ok"] and backup.exists() and any(backup.iterdir()):
+            return warning
+        message = "업데이트를 완료했습니다." if result["ok"] else "업데이트를 적용하지 못해 이전 버전으로 복원했습니다. " + str(result.get("error", ""))
         shutil.rmtree(work, ignore_errors=True)
         return message
     except (OSError, ValueError):
-        if not (work / "backup").exists():
-            shutil.rmtree(work, ignore_errors=True)
-            return "이전 업데이트 준비가 중단되어 임시 파일을 정리했습니다. 다시 시도해 주세요."
-        return "이전 업데이트가 중단되었습니다. update-workspace/backup의 기존 파일을 확인해 주세요."
+        return warning if backup.exists() else "업데이트 결과를 확인할 수 없습니다. update-workspace를 확인해 주세요."

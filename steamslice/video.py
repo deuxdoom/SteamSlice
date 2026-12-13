@@ -1,4 +1,5 @@
 """동영상에서 원하는 구간을 GIF로 추출한다. ffmpeg를 사용하며 Qt에 의존하지 않는다."""
+import math
 import os
 import re
 import shutil
@@ -144,7 +145,11 @@ def grab_frame(path, ts, max_w=960, cancel=None, info: VideoInfo | None = None):
 
 def check_clip(info, start, end):
     """구간이 올바른지 확인한다. 올바르지 않으면 이유를 담은 VideoError를 발생시킨다."""
-    if start < 0 or end > info.duration + 0.05 or end - start < MIN_CLIP_SECONDS:
+    if info.duration < MIN_CLIP_SECONDS:
+        raise VideoError(f"영상이 너무 짧습니다. {MIN_CLIP_SECONDS}초 이상의 동영상을 선택해 주세요.")
+    # 1.2 - 1.0처럼 정확히 0.2초인 구간의 부동소수점 오차만 허용한다.
+    if (not math.isfinite(start) or not math.isfinite(end) or start < 0
+            or end > info.duration + 0.05 or end - start < MIN_CLIP_SECONDS - 1e-9):
         raise VideoError("구간이 올바르지 않습니다. 시작과 끝 시각을 다시 지정해 주세요.")
     if end - start > MAX_CLIP_SECONDS + 0.001:
         raise VideoError(f"구간이 너무 깁니다. {MAX_CLIP_SECONDS:.0f}초 이하로 지정해 주세요.")

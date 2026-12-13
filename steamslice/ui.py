@@ -33,7 +33,7 @@ QCheckBox { spacing: 10px; padding: 6px 0; }
 QCheckBox::indicator { width: 18px; height: 18px; border-radius: 4px; border: 1px solid #3d4f63; background: #202a38; }
 QCheckBox::indicator:checked { image: url("@CHECK@"); background: #4fd1ff; border-color: #4fd1ff; }
 QComboBox QAbstractItemView { background: #202a38; selection-background-color: #33475f; }
-QPushButton:focus-visible { border: 1px solid #4fd1ff; }
+QPushButton:focus, #chip:focus { outline: 1px solid #4fd1ff; }
 #toolbar { padding: 7px 10px; }
 QScrollArea { border: none; background: transparent; }
 QScrollBar:vertical { background: #1a2230; width: 8px; }
@@ -55,8 +55,9 @@ QPushButton:disabled { background: #202a38; color: #5c6670; }
 #primary:disabled { background: #223042; color: #5c6670; }
 #link { background: transparent; color: #8a95a3; padding: 4px; text-align: left; }
 #link:hover { color: #ffffff; }
-#chip { background: #202a38; border-radius: 6px; padding: 8px 4px; color: #d6dee8; }
+#chip { background: #202a38; border: 1px solid transparent; border-radius: 6px; padding: 7px 3px; color: #d6dee8; }
 #chip:hover { background: #2a3850; }
+#chip[current="true"] { border-color: #4fd1ff; color: #4fd1ff; }
 #chip:disabled { color: #8a95a3; }
 #done { font-weight: 600; color: #8a95a3; }
 #done[ready="true"] { color: #9bd64a; }
@@ -165,6 +166,12 @@ class MediaLoader(QThread):
             try:
                 core.check_cancel(self.cancel)
                 info = video.probe(path, self.cancel) if video.is_video(path) else core.probe(path, self.cancel)
+                if isinstance(info, video.VideoInfo):
+                    video.check_clip(info, 0.0, min(info.duration, DEFAULT_CLIP_SECONDS))
+                    core.plan(info.width, info.height)
+                else:
+                    core.plan(info[0], info[1])
+                core.check_cancel(self.cancel)
                 self.done.emit(path, info)
             except core.Cancelled:
                 return
@@ -221,6 +228,7 @@ class QueueItem:
     result: core.Result | None = None
     error: str = ""
     state: str = "대기"
+    part_index: int = 0
 
 
 @dataclass
@@ -278,20 +286,20 @@ class Worker(QThread):
 
 class FrameGrabber(QThread):
     """동영상의 특정 시각의 화면을 백그라운드에서 읽는다. 요청이 밀리면 가장 최근의 요청만 처리한다."""
-    frame = pyqtSignal(str, bytes)   # (동영상 경로, JPEG 바이트)
+    frame = pyqtSignal(str, bytes, object)
 
     def __init__(self):
         super().__init__()
         self.cond = threading.Condition()
-        self.request: tuple[str, float, threading.Event] | None = None
+        self.request: tuple[str, float, threading.Event, video.VideoInfo | None] | None = None
         self.cancel = threading.Event()
         self.closing = False
 
-    def ask(self, path, ts):
+    def ask(self, path, ts, info: video.VideoInfo | None = None):
         with self.cond:
             self.cancel.set()
             self.cancel = threading.Event()
-            self.request = (path, ts, self.cancel)
+            self.request = (path, ts, self.cancel, info)
             self.cond.notify()
         if not self.isRunning() and not self.closing:
             self.start()
@@ -318,11 +326,13 @@ class FrameGrabber(QThread):
             if req is None:
                 continue
             try:
-                data = video.grab_frame(req[0], req[1], cancel=req[2])
-                if not req[2].is_set():
-                    self.frame.emit(req[0], data)
-            except (core.SliceError, core.Cancelled):
-                pass   # 화면을 읽지 못하면 이전 화면을 그대로 둔다
+                data = video.grab_frame(req[0], req[1], cancel=req[2], info=req[3])
+            except core.Cancelled:
+                continue
+            except (core.SliceError, OSError):
+                data = b""
+            if not req[2].is_set():
+                self.frame.emit(req[0], data, req[2])
 
 
 class RangeBar(QWidget):
@@ -439,15 +449,17 @@ class Preview(QWidget):
         super().__init__()
         self.movie: QMovie | None = None
         self.still: QImage | None = None    # 동영상의 한 장면
+        self.placeholder = ""
         self.setMinimumHeight(150)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
-    def set_still(self, image):
+    def set_still(self, image, placeholder=""):
         if self.movie:
             self.movie.stop()
             self.movie.deleteLater()
             self.movie = None
         self.still = image
+        self.placeholder = placeholder
         self.update()
 
     def load(self, path, width=960, height=540):
@@ -455,6 +467,7 @@ class Preview(QWidget):
             self.movie.stop()
             self.movie.deleteLater()
         self.still = None
+        self.placeholder = ""
         self.movie = QMovie(path, parent=self)
         if width > 960:
             self.movie.setScaledSize(QSize(960, max(1, height * 960 // width)))
@@ -463,7 +476,8 @@ class Preview(QWidget):
         self.movie.start()
 
     def mouseReleaseEvent(self, a0):
-        self.clicked.emit()
+        if a0 and a0.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
 
     def paintEvent(self, a0):
         p = QPainter(self)
@@ -475,7 +489,8 @@ class Preview(QWidget):
             p.setBrush(theme_color("#1a2230"))
             p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 10, 10)
             p.setPen(theme_color("#8a95a3"))
-            p.drawText(r, Qt.AlignmentFlag.AlignCenter, "GIF 또는 동영상을 끌어다 놓으세요\n누르면 파일을 선택할 수 있습니다")
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, self.placeholder or
+                       "GIF 또는 동영상을 끌어다 놓으세요\n누르면 파일을 선택할 수 있습니다")
             return
         scale = min(r.width() / img.width(), r.height() / img.height())
         w, h = img.width() * scale, img.height() * scale
@@ -503,7 +518,9 @@ class DragLabel(QLabel):
         super().__init__()
         self.path = ""
         self.dragged = False
+        self.origin = QPointF()
         self.setObjectName("chip")
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -513,9 +530,12 @@ class DragLabel(QLabel):
 
     def mousePressEvent(self, ev):
         self.dragged = False
+        if ev:
+            self.origin = ev.position()
 
     def mouseMoveEvent(self, ev):
-        if self.path and ev and ev.buttons() & Qt.MouseButton.LeftButton and not self.dragged:
+        if (self.path and ev and ev.buttons() & Qt.MouseButton.LeftButton and not self.dragged
+                and (ev.position() - self.origin).manhattanLength() >= QApplication.startDragDistance()):
             self.dragged = True
             mime = QMimeData()
             mime.setUrls([QUrl.fromLocalFile(self.path)])
@@ -524,8 +544,14 @@ class DragLabel(QLabel):
             drag.exec(Qt.DropAction.CopyAction)
 
     def mouseReleaseEvent(self, ev):
-        if self.path and not self.dragged:
+        if self.path and ev and ev.button() == Qt.MouseButton.LeftButton and not self.dragged:
             self.clicked.emit(self.path)
+
+    def keyPressEvent(self, ev):
+        if self.path and ev and ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.clicked.emit(self.path)
+        else:
+            super().keyPressEvent(ev)
 
 
 class Window(QWidget):
@@ -537,6 +563,7 @@ class Window(QWidget):
         self.worker: Worker | None = None
         self.loader: MediaLoader | None = None
         self.update_task: UpdateTask | None = None
+        self.update_status = f"현재 버전 {__version__}"
         self.pending_update = None
         self._closing = False
         self._closed = False
@@ -682,7 +709,7 @@ class Window(QWidget):
             self.decorate(self.update_button, "update")
             self.update_button.clicked.connect(self.check_update)
             lay.addWidget(self.update_button)
-            self.update_label = QLabel(f"현재 버전 {__version__}")
+            self.update_label = QLabel(self.update_status)
             self.update_label.setObjectName("hint")
             self.update_label.setWordWrap(True)
             self.update_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -691,6 +718,7 @@ class Window(QWidget):
             close.clicked.connect(dialog.close)
             lay.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
             self.settings_dialog = dialog
+            self.update_button.setEnabled(self.update_task is None and not self.busy())
         self.settings_dialog.show()
         self.settings_dialog.raise_()
         self.settings_dialog.activateWindow()
@@ -727,20 +755,25 @@ class Window(QWidget):
         self.about_dialog.raise_()
         self.about_dialog.activateWindow()
 
+    def show_update_status(self, message: str):
+        self.update_status = message
+        if self.settings_dialog:
+            self.update_label.setText(message)
+
     def check_update(self, checked=False, automatic=False):
         if self.update_task or self._closing:
             return
         if self.worker or self.loader:
             if not automatic:
-                self.say("현재 작업이 끝난 뒤 업데이트를 확인해 주세요.")
+                self.show_update_status("현재 작업이 끝난 뒤 업데이트를 확인해 주세요.")
+                self.say(self.update_status)
             return
         self._automatic_update = automatic
         self.update_task = UpdateTask()
         self.update_task.done.connect(self.on_release)
         self.update_task.failed.connect(self.update_failed)
         self.update_task.start()
-        if self.settings_dialog:
-            self.update_label.setText("새 버전을 확인하는 중...")
+        self.show_update_status("새 버전을 확인하는 중…")
         self.refresh()
 
     def clear_update_task(self):
@@ -754,8 +787,7 @@ class Window(QWidget):
         self.clear_update_task()
         if self._closing:
             return
-        if self.settings_dialog:
-            self.update_label.setText(message)
+        self.show_update_status(message)
         if not self._automatic_update:
             self.say(message, error=True)
 
@@ -764,10 +796,14 @@ class Window(QWidget):
         if self._closing:
             return
         if updater.version_tuple(release.version) <= updater.version_tuple(__version__):
-            if self.settings_dialog:
-                self.update_label.setText(f"최신 버전입니다 ({__version__}).")
+            self.show_update_status(f"최신 버전입니다 ({__version__}).")
             if not self._automatic_update:
                 self.say(f"최신 버전입니다 ({__version__}).")
+            return
+        self.show_update_status(f"새 버전 {release.version}이 있습니다.")
+        if not updater.supported():
+            self.show_update_status(self.update_status + " 소스 실행은 GitHub에서 직접 업데이트해 주세요.")
+            self.say(self.update_status)
             return
         # 시작 자동 확인은 작업/트레이를 방해하지 않고 설정에서 설치하도록 알린다.
         if self._automatic_update:
@@ -775,11 +811,9 @@ class Window(QWidget):
             if self.tray.isVisible():
                 self.tray.showMessage(APP_NAME, f"새 버전 {release.version}이 있습니다. 설정에서 업데이트해 주세요.")
             return
-        if not updater.supported():
-            self.say(f"새 버전 {release.version}이 있습니다. 소스 실행은 GitHub에서 직접 업데이트해 주세요.")
-            return
         if self.busy():
-            self.say("현재 작업이 끝난 뒤 업데이트를 다시 확인해 주세요.")
+            self.show_update_status("현재 작업이 끝난 뒤 업데이트를 다시 확인해 주세요.")
+            self.say(self.update_status)
             return
         answer = QMessageBox.question(self, "SteamSlice 업데이트", f"{__version__} → {release.version}\n새 버전을 받아 SHA-256 검사 후 설치하고 다시 실행할까요?",
                                       QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -788,6 +822,8 @@ class Window(QWidget):
             return
         self._automatic_update = False
         self.update_task = UpdateTask(release)
+        self.show_update_status("업데이트 다운로드 준비 중…")
+        self.update_task.stage.connect(self.show_update_status)
         self.update_task.stage.connect(self.say)
         self.update_task.done.connect(self.update_prepared)
         self.update_task.failed.connect(self.update_failed)
@@ -1031,7 +1067,7 @@ class Window(QWidget):
 
     def on_bar(self, moved):
         self.sync_clip()
-        self.grabber.ask(self.src, moved)
+        self.grabber.ask(self.src, moved, self.vinfo)
 
     def on_spin(self):
         if self.vinfo is None:
@@ -1049,9 +1085,9 @@ class Window(QWidget):
         self.bar.set_range(self.vinfo.duration, start, end)
         self.on_bar(moved)
 
-    def on_frame(self, path, data):
-        if not self._closing and self.vinfo is not None and path == self.src:
-            self.preview.set_still(QImage.fromData(data))
+    def on_frame(self, path, data, request):
+        if not self._closing and self.vinfo is not None and path == self.src and not request.is_set():
+            self.preview.set_still(QImage.fromData(data), "미리보기를 읽지 못했습니다. 다른 시각을 선택해 주세요.")
 
     def build_upload(self):
         """저장·생성, 결과, 등록 안내가 항상 같은 위치에 있는 영역."""
@@ -1094,7 +1130,7 @@ class Window(QWidget):
         for i in range(core.N):
             c = DragLabel()
             c.setText(f"{i + 1}번\n대기")
-            c.clicked.connect(steam.reveal)
+            c.clicked.connect(self.reveal_part)
             self.chips.append(c)
             chips.addWidget(c, 1)
         lay.addLayout(chips)
@@ -1106,6 +1142,20 @@ class Window(QWidget):
         heading = QLabel("03  스팀 등록 안내")
         heading.setObjectName("section")
         lay.addWidget(heading)
+        steps = QHBoxLayout()
+        self.b_previous = QPushButton("이전 복사")
+        self.b_next = QPushButton("다음 복사")
+        self.b_part = QPushButton("1번 파일 경로 복사")
+        self.decorate(self.b_part, "copy")
+        self.b_part.setToolTip("파일 선택 창의 파일 이름 칸에 붙여 넣을 경로를 복사합니다.")
+        self.b_part.clicked.connect(lambda: self.copy_part(0))
+        for button, offset in ((self.b_previous, -1), (self.b_next, 1)):
+            button.setToolTip("이전 조각 경로를 복사합니다." if offset < 0 else "다음 조각 경로를 복사합니다.")
+            button.clicked.connect(lambda checked, offset=offset: self.copy_part(offset))
+        steps.addWidget(self.b_previous)
+        steps.addWidget(self.b_part, 1)
+        steps.addWidget(self.b_next)
+        lay.addLayout(steps)
         howto = QVBoxLayout()
         howto.setSpacing(6)
         for line in steam.HOWTO[1:]:
@@ -1119,16 +1169,19 @@ class Window(QWidget):
         foot = QHBoxLayout()
         self.b_page = QPushButton("업로드 페이지 열기")
         self.decorate(self.b_page, "upload")
-        self.b_page.clicked.connect(steam.open_upload_page)
+        self.b_page.clicked.connect(self.open_upload)
         self.b_snip = QPushButton("명령어 복사")
         self.decorate(self.b_snip, "copy")
-        self.b_snip.clicked.connect(lambda: self.copy(steam.CONSOLE_SNIPPET, "명령어를 복사했습니다. 업로드 페이지의 "
-                                                      "Console 창에 붙여 넣고 Enter를 누르세요."))
+        self.b_snip.clicked.connect(self.copy_command)
+        self.copy_on_open = QCheckBox("열 때 복사")
+        self.copy_on_open.setToolTip("업로드 페이지를 열 때 명령어도 클립보드에 복사합니다. 명령어는 직접 실행합니다.")
+        self.copy_on_open.setAccessibleName("업로드 페이지를 열 때 명령어 복사")
         self.notice = QLabel(steam.NOTICE)
         self.notice.setObjectName("notice")
         self.notice.setWordWrap(True)
         foot.addWidget(self.b_page)
         foot.addWidget(self.b_snip)
+        foot.addWidget(self.copy_on_open)
         foot.addStretch(1)
         lay.addLayout(foot)
         lay.addWidget(self.notice)
@@ -1146,8 +1199,18 @@ class Window(QWidget):
         busy = self.busy()
         count = sum(item.media is not None for item in self.items)
         self.go.setEnabled(bool(count or self.src) and not busy)
-        self.go.setText("만드는 중..." if busy else f"{count}개 연속 만들기" if count > 1 else "5조각 만들기")
-        self.stop.setEnabled(self.worker is not None or self.loader is not None)
+        action = f"{count}개 연속 만들기" if count > 1 else "5조각 만들기"
+        if self._closing:
+            action = "종료 중…"
+        elif self.loader:
+            action = "파일 읽는 중…"
+        elif self.worker:
+            action = "만드는 중…"
+        elif busy:
+            action = "업데이트 준비 중…"
+        self.go.setText(action)
+        task = self.worker or self.loader
+        self.stop.setEnabled(task is not None and not task.cancel.is_set() and not self._closing)
         self.pick_btn.setEnabled(not busy)
         self.queue.setEnabled(bool(self.items) and not busy)
         self.remove_btn.setEnabled(bool(self.items) and not busy)
@@ -1159,16 +1222,26 @@ class Window(QWidget):
         if self.settings_dialog:
             self.update_button.setEnabled(self.update_task is None and not busy)
         ready = self.result is not None and not busy
+        item = self.selected_item()
+        index = item.part_index if item is not None and self.result else 0
+        self.b_previous.setEnabled(ready and index > 0)
+        self.b_next.setEnabled(ready and index < core.N - 1)
+        self.b_part.setEnabled(ready)
+        self.b_part.setText(f"{index + 1}번 파일 경로 복사")
+        for i, chip in enumerate(self.chips):
+            chip.setProperty("current", "true" if ready and i == index else "false")
+            repolish(chip)
         self.done_label.setProperty("ready", "true" if ready else "false")
         repolish(self.done_label)
         for widget in (self.b_folder, self.b_path, *self.chips):
             widget.setEnabled(ready)
         if self.result is None:
-            self.done_label.setText("조각을 만드는 중입니다." if busy else "생성한 조각이 여기에 표시됩니다.")
+            self.done_label.setText("조각을 만드는 중입니다." if self.worker else "생성한 조각이 여기에 표시됩니다.")
             self.path_label.setText("완료 후 저장 폴더가 자동으로 열립니다.")
             for i, chip in enumerate(self.chips):
                 chip.path = ""
                 chip.setText(f"{i + 1}번\n대기")
+                chip.setToolTip("")
             return
         r = self.result
         self.done_label.setText(f"조각 5개 생성 완료 · {r.seconds:.0f}초")
@@ -1214,17 +1287,27 @@ class Window(QWidget):
     def add_files(self, paths):
         if self.busy():
             return
-        existing = {os.path.normcase(os.path.abspath(item.path)) for item in self.items}
+        existing = {os.path.normcase(item.path): i for i, item in enumerate(self.items)}
         added = []
+        selected = None
         for path in paths:
-            key = os.path.normcase(os.path.abspath(path))
-            if key not in existing:
-                existing.add(key)
-                added.append(os.path.normpath(os.path.abspath(path)))
+            path = os.path.abspath(path)
+            key = os.path.normcase(path)
+            index = existing.get(key)
+            if index is None:
+                index = existing[key] = len(self.items)
+                self.items.append(QueueItem(path))
+            elif self.items[index].state == "읽기 실패":
+                self.items[index] = QueueItem(path)
+            else:
+                continue
+            added.append(path)
+            if selected is None:
+                selected = index
         if not added:
+            if paths:
+                self.say("이미 목록에 있는 파일입니다. 목록에서 선택해 주세요.")
             return
-        selected = len(self.items)
-        self.items.extend(QueueItem(path) for path in added)
         self.render_queue(selected)
         self.select_item(selected)
         self.loader = MediaLoader(added)
@@ -1268,11 +1351,14 @@ class Window(QWidget):
         self.src = ""
         self.result = None
         self.vinfo = None
+        self.grabber.cancel.set()
         self.preview.set_still(None)
         self.info.setText(item.path if item else "파일을 선택하면 크기와 재생 정보를 표시합니다.")
         self.update_dest()
         if item and item.error:
             self.say(item.error, error=True)
+        elif item is None:
+            self.say("GIF 또는 동영상 파일을 선택하세요.")
         self.refresh()
 
     def item_load_failed(self, path, message):
@@ -1282,16 +1368,33 @@ class Window(QWidget):
         self.render_queue()
 
     def load_finished(self):
-        if self.loader:
-            self.loader.wait()
-            self.loader.deleteLater()
-            self.loader = None
-        if not self._closing:
+        if self.loader is None:
+            return
+        self.loader.wait()
+        cancelled = self.loader.cancel.is_set()
+        self.loader.deleteLater()
+        self.loader = None
+        if self._closing:
+            return
+        selected = self.selected_item()
+        if cancelled:
+            # 검사하지 못한 항목을 남겨 두면 중복 검사 때문에 다시 넣을 수 없다.
+            self.items = [item for item in self.items if item.media is not None or item.error]
+        ready = [i for i, item in enumerate(self.items) if item.media is not None]
+        failed = len(self.items) - len(ready)
+        if selected is None or selected.media is None:
+            self.render_queue(ready[0] if ready else 0)
+            self.select_item(self.queue.currentIndex())
+        else:
             self.render_queue()
-            if len(self.items) > 1:
-                count = sum(item.media is not None for item in self.items)
-                self.say(f"{count}/{len(self.items)}개 파일 준비. 목록에서 파일별 구간을 정한 뒤 연속 만들기를 누르세요.")
-            self.refresh()
+        if cancelled:
+            self.say(f"파일 읽기를 취소했습니다. 준비된 파일 {len(ready)}개를 유지합니다.")
+        elif len(self.items) > 1:
+            if failed:
+                self.say(f"준비 {len(ready)}개 · 읽기 실패 {failed}개. 목록에서 원인을 확인하고 파일을 다시 추가할 수 있습니다.", error=True)
+            else:
+                self.say(f"{len(ready)}개 파일 준비. 목록에서 파일별 구간을 정한 뒤 연속 만들기를 누르세요.")
+        self.refresh()
 
     def load_failed(self, message):
         if not self._closing:
@@ -1329,9 +1432,10 @@ class Window(QWidget):
         self.vinfo = info
         pl = core.plan(w, h)
         if info is None:
+            self.grabber.cancel.set()
             self.preview.load(path, w, h)
         else:
-            self.preview.set_still(None)
+            self.preview.set_still(None, "영상 미리보기를 불러오는 중…")
             for spin in (self.s_start, self.s_end):
                 spin.blockSignals(True)
                 spin.setRange(0.0, info.duration)
@@ -1342,7 +1446,7 @@ class Window(QWidget):
             self.fps.blockSignals(False)
             self.bar.set_range(info.duration, start, end)
             self.sync_clip()
-            self.grabber.ask(path, start)
+            self.grabber.ask(path, start, info)
         self.info.setText(f"{os.path.basename(path)}  ·  {w}×{h}  ·  {detail}  →  "
                           f"조각 {core.SLICE_W}×{pl.total_h} × {core.N}개")
         self.update_dest()
@@ -1353,7 +1457,7 @@ class Window(QWidget):
         elif info is not None:
             self.say("막대의 손잡이를 끌거나 시각을 입력해서 사용할 구간을 정한 뒤 '5조각 만들기'를 누르세요.")
         else:
-            self.say("원본이 작아서 확대됩니다. 화질이 떨어질 수 있습니다." if pl.upscaled else "")
+            self.say("원본이 작아서 확대됩니다. 화질이 떨어질 수 있습니다." if pl.upscaled else "저장 위치를 확인한 뒤 조각을 만드세요.")
         self.refresh()
 
     # ---------- 만들기 ----------
@@ -1374,17 +1478,23 @@ class Window(QWidget):
             out = (os.path.join(self.out_parent, core.stem_for(item.path, item.clip) + "_steam")
                    if self.out_parent else core.default_out_dir(item.path, item.clip))
             jobs.append((item.path, out, item.clip))
-        destinations = [os.path.normcase(os.path.abspath(job[1])) for job in jobs]
-        if len(set(destinations)) != len(destinations):
-            self.say("같은 이름과 구간의 파일은 저장 폴더가 겹칩니다. 원본 파일 이름을 다르게 지정해 주세요.", error=True)
+        try:
+            overwrites = self.check_destinations(jobs)
+        except (core.SliceError, OSError) as exc:
+            self.say(f"저장 위치를 확인해 주세요. {exc}", error=True)
             return
-        overwrites = [out for _, out, _ in jobs if os.path.isdir(out) and os.listdir(out)]
         if overwrites:
-            a = QMessageBox.question(self, APP_NAME, "이미 만든 조각이 있습니다. 해당 결과를 덮어쓸까요?\n" + "\n".join(overwrites))
+            summary = "\n".join(overwrites[:4])
+            if len(overwrites) > 4:
+                summary += f"\n외 {len(overwrites) - 4}개 폴더"
+            a = QMessageBox.question(self, APP_NAME, "이미 만든 조각이 있습니다. 해당 결과를 덮어쓸까요?\n" + summary,
+                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                     QMessageBox.StandardButton.No)
             if a != QMessageBox.StandardButton.Yes:
                 return
         for item in self.batch_items:
             item.result, item.error, item.state = None, "", "대기"
+            item.part_index = 0
         self.result = None
         src, out, clip = jobs[0]
         self.worker = Worker(src, out, self.lossy.value(), clip, jobs=jobs if len(jobs) > 1 else None)
@@ -1395,17 +1505,43 @@ class Window(QWidget):
         self.worker.done.connect(self.on_done)
         self.worker.failed.connect(lambda m: self.finish(m, error=True))
         self.worker.cancelled.connect(self.on_cancelled)
-        self.on_item_active(0)
+        if len(jobs) == 1:
+            self.on_item_active(0)
         self.worker.start()
         self.refresh()
+
+    def check_destinations(self, jobs) -> list[str]:
+        def key(path):
+            return os.path.normcase(os.path.realpath(path))
+
+        inputs = {key(item.path) for item in self.items}
+        destinations = set()
+        overwrites = []
+        for src, out, clip in jobs:
+            folder = key(out)
+            if folder in destinations:
+                raise core.SliceError("저장 폴더가 겹칩니다. 원본 파일 이름을 다르게 지정해 주세요.")
+            destinations.add(folder)
+            if os.path.lexists(out) and not os.path.isdir(out):
+                raise core.SliceError(f"폴더를 만들 수 없는 경로입니다. {out}")
+            overwrite = False
+            for path in core.part_paths(out, core.stem_for(src, clip)):
+                if key(path) in inputs:
+                    raise core.SliceError(f"결과가 목록의 원본 파일과 겹칩니다. 저장 위치를 변경해 주세요. {path}")
+                if core.existing_part(path):
+                    overwrite = True
+            if overwrite:
+                overwrites.append(out)
+        return overwrites
 
     def cancel(self):
         if self.loader:
             self.loader.cancel.set()
-            self.say("파일 열기를 취소했습니다.")
+            self.say("파일 읽기를 취소하는 중…")
         if self.worker:
             self.worker.cancel.set()
             self.say("취소하는 중...")
+        self.refresh()
 
     def on_done(self, result):
         if self._closing:
@@ -1424,7 +1560,7 @@ class Window(QWidget):
             item = self.batch_items[0]
             item.result, item.state = result, "완료"
         self.result = result
-        self.finish(f"완료했습니다 ({core.compression_summary(result)}). 저장한 폴더를 탐색기로 열었습니다.")
+        self.finish(f"완료했습니다 ({core.compression_summary(result)}).")
         self.open_folder()
 
     def on_item_active(self, index):
@@ -1475,13 +1611,53 @@ class Window(QWidget):
     def open_folder(self):
         """탐색기에서 저장 폴더를 열고 1번 조각을 선택해서 보여준다."""
         if self.result:
-            steam.reveal(self.result.files[0])
+            self.reveal_part(self.result.files[0])
 
-    def copy(self, text, message):
+    def reveal_part(self, path):
+        if not os.path.isfile(path):
+            self.say("조각을 찾을 수 없습니다. 파일이 이동되었는지 확인해 주세요.", error=True)
+            return
+        try:
+            steam.reveal(path)
+        except OSError:
+            self.say("탐색기를 열지 못했습니다. 경로 복사로 저장 위치를 확인해 주세요.", error=True)
+
+    def copy_part(self, offset: int):
+        item = self.selected_item()
+        if self.busy() or item is None or self.result is None:
+            return
+        index = item.part_index + offset
+        if not 0 <= index < core.N:
+            return
+        path = self.result.files[index]
+        if not os.path.isfile(path):
+            self.say(f"{index + 1}번 조각을 찾을 수 없습니다. 저장 폴더를 확인해 주세요.", error=True)
+            return
+        if self.copy(path, f"{index + 1}번 경로를 복사했습니다. 파일 선택 창의 파일 이름 칸에 붙여 넣으세요."):
+            item.part_index = index
+            self.refresh()
+
+    def open_upload(self):
+        try:
+            opened = steam.open_upload_page()
+        except OSError:
+            opened = False
+        if not opened:
+            self.say(f"브라우저를 열지 못했습니다. 직접 접속해 주세요. {steam.UPLOAD_URL}", error=True)
+        elif self.copy_on_open.isChecked():
+            self.copy_command()
+
+    def copy_command(self):
+        self.copy(steam.CONSOLE_SNIPPET, "명령어를 복사했습니다. 업로드 페이지의 Console 창에 붙여 넣고 Enter를 누르세요.")
+
+    def copy(self, text, message) -> bool:
         clipboard = QApplication.clipboard()
-        if clipboard:
-            clipboard.setText(text)
+        if clipboard is None:
+            self.say("클립보드를 사용할 수 없습니다. 잠시 후 다시 시도해 주세요.", error=True)
+            return False
+        clipboard.setText(text)
         self.say(message)
+        return True
 
     def closeEvent(self, a0):
         if a0 is None:

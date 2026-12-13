@@ -16,8 +16,8 @@ HOWTO = (
 )
 
 
-def open_upload_page():
-    webbrowser.open(UPLOAD_URL)
+def open_upload_page() -> bool:
+    return webbrowser.open(UPLOAD_URL)
 
 
 def reveal(path):

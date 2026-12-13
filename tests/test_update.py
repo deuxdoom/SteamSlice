@@ -15,6 +15,22 @@ from steamslice.instance import InstanceLock
 
 
 class UpdateTests(unittest.TestCase):
+    def test_save_never_replaces_directory_with_part_name(self):
+        with tempfile.TemporaryDirectory(dir=core.temp_root()) as folder:
+            root = Path(folder)
+            source = root / "new.gif"
+            source.write_bytes(b"new")
+            original = root / "test_1.gif"
+            original.write_bytes(b"original")
+            directory = root / "test_2.gif"
+            directory.mkdir()
+            (directory / "user.txt").write_bytes(b"keep")
+            with self.assertRaises(core.SliceError):
+                core.save_parts([str(source)] * core.N, folder, "test", threading.Event())
+            self.assertEqual(original.read_bytes(), b"original")
+            self.assertEqual((directory / "user.txt").read_bytes(), b"keep")
+            self.assertFalse(list(root.glob(".steamslice_*")))
+
     def test_save_failure_restores_existing_results(self):
         with tempfile.TemporaryDirectory(dir=core.temp_root()) as folder:
             root = Path(folder)
@@ -46,6 +62,14 @@ class UpdateTests(unittest.TestCase):
             work.mkdir()
             (work / "package.zip").write_bytes(b"partial")
             with patch.object(updater, "supported", return_value=True), patch.object(core, "app_dir", return_value=str(root)):
+                self.assertIn("정리", updater.previous_result())
+            self.assertFalse(work.exists())
+
+    def test_restart_cleans_leftover_updater_after_process_exits(self):
+        with tempfile.TemporaryDirectory(dir=core.temp_root()) as folder:
+            work = Path(folder) / updater.WORK_NAME
+            self.tree(work / "new", "new")
+            with patch.object(updater, "supported", return_value=True), patch.object(core, "app_dir", return_value=folder):
                 self.assertIn("정리", updater.previous_result())
             self.assertFalse(work.exists())
 
@@ -88,13 +112,23 @@ class UpdateTests(unittest.TestCase):
             with self.assertRaises(updater.UpdateError):
                 updater.version_tuple(version)
 
-    def package(self, path: Path, extra: str = ""):
+    def package(self, path: Path, extra: str = "", empty: str = ""):
         with zipfile.ZipFile(path, "w") as archive:
-            for name in ("SteamSlice.exe", "bin/python314.dll", "bin/ffmpeg.exe", "bin/gifsicle.exe"):
-                archive.writestr("SteamSlice/" + name, b"payload")
+            for name in ("SteamSlice.exe", "bin/python314.dll", "bin/ffmpeg.exe", "bin/gifsicle.exe",
+                         "bin/LICENSE", "bin/THIRD_PARTY_NOTICES.md", "bin/PyQt6/Qt6/plugins/imageformats/qjpeg.dll"):
+                archive.writestr("SteamSlice/" + name, b"" if name.endswith(empty) and empty else b"payload")
             archive.writestr("SteamSlice/settings.json", b"must not overwrite")
             if extra:
                 archive.writestr(extra, b"unsafe")
+
+    def test_empty_required_file_rejected_before_extraction(self):
+        with tempfile.TemporaryDirectory(dir=core.temp_root()) as folder:
+            root = Path(folder)
+            for empty in ("qjpeg.dll", "LICENSE", "THIRD_PARTY_NOTICES.md", "ffmpeg.exe", "python314.dll"):
+                self.package(root / "test.zip", empty=empty)
+                with self.assertRaises(updater.UpdateError):
+                    updater.extract(root / "test.zip", root / "new", threading.Event())
+                self.assertFalse((root / "new").exists())
 
     def test_zip_rejects_windows_path_escape(self):
         with tempfile.TemporaryDirectory(dir=core.temp_root()) as folder:
@@ -150,6 +184,35 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual((root / updater.EXE_NAME).read_text(), "old")
             self.assertEqual((root / "bin/library.dll").read_text(), "old")
             self.assertFalse(json.loads((work / "result.json").read_text())["ok"])
+
+    def test_failed_launch_and_failed_restore_retain_backup_on_restart(self):
+        with tempfile.TemporaryDirectory(dir=core.temp_root()) as folder:
+            root = Path(folder)
+            work = root / updater.WORK_NAME
+            self.tree(root, "old")
+            self.tree(work / "new", "new")
+            def failed_launch(exe):
+                raise OSError("cannot launch")
+            with (patch.object(apply_update.shutil, "rmtree", side_effect=OSError("locked")),
+                  patch.object(apply_update.time, "sleep"), self.assertRaises(OSError)):
+                apply_update.replace_payload(root, work, failed_launch)
+            self.assertFalse((work / "result.json").exists())
+            with patch.object(updater, "supported", return_value=True), patch.object(core, "app_dir", return_value=folder):
+                for result in (None, "[]", '{"ok":"false"}', '{"ok":false}'):
+                    if result:
+                        (work / "result.json").write_text(result)
+                    self.assertIn("backup", updater.previous_result())
+                    self.assertEqual((work / "backup/bin/library.dll").read_text(), "old")
+
+    def test_unrelated_workspace_is_not_deleted(self):
+        with tempfile.TemporaryDirectory(dir=core.temp_root()) as folder:
+            work = Path(folder) / updater.WORK_NAME
+            work.mkdir()
+            (work / "my.gif").write_bytes(b"keep")
+            (work / "package.zip").write_bytes(b"partial")
+            with patch.object(updater, "supported", return_value=True), patch.object(core, "app_dir", return_value=folder):
+                self.assertIn("확인", updater.previous_result())
+            self.assertEqual((work / "my.gif").read_bytes(), b"keep")
 
     def test_download_hash_mismatch_removes_file(self):
         class Response:

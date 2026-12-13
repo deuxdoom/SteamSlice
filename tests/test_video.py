@@ -2,6 +2,7 @@
 import math
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -114,6 +115,26 @@ class VideoColorTests(unittest.TestCase):
             self.assertEqual(data[-1], 0x21)
             self.assertLessEqual(len(data), core.SIZE_LIMIT)
         self.assertFalse(list((self.root / "parts").glob(".steamslice_*")))
+
+    def test_exact_minimum_clip_and_invalid_times(self):
+        info = video.VideoInfo(2.0, 320, 180, 25.0)
+        video.check_clip(info, 1.0, 1.2)
+        for start, end in ((1, 1.199), (float("nan"), 1.0), (0, float("nan")), (0, float("inf"))):
+            with self.assertRaises(core.SliceError):
+                video.check_clip(info, start, end)
+        with self.assertRaises(core.SliceError):
+            video.check_clip(video.VideoInfo(0.1, 320, 180, 25), 0, 0.1)
+
+    def test_cli_honors_start_and_fps_without_end(self):
+        for start in (0, 0.4):
+            out = self.root / f"cli_{start}"
+            args = ["--start", str(start)] if start else []
+            proc = subprocess.run([sys.executable, "-m", "steamslice", str(self.sources["bt709"]),
+                                   "--out", str(out), *args, "--fps", "10"],
+                                  cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((out / f"bt709_{int(start * 1000)}_1000_1.gif").is_file())
+            self.assertIn(f"{round((1-start)*10)}프레임".encode(), proc.stdout)
 
 
 if __name__ == "__main__":

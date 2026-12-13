@@ -62,10 +62,8 @@ def replace_payload(app: Path, work: Path, launch: Callable[[Path], None]) -> di
                 shutil.copytree(work / "new" / name, app / name)
             else:
                 shutil.copy2(work / "new" / name, app / name)
-        result = {"ok": True}
-        (work / "result.json").write_text(json.dumps(result), encoding="utf-8")
         launch(app / updater.EXE_NAME)
-        return result
+        result = {"ok": True}
     except OSError as exc:
         for name in reversed(installed):
             target = app / name
@@ -78,7 +76,11 @@ def replace_payload(app: Path, work: Path, launch: Callable[[Path], None]) -> di
         result = {"ok": False, "error": str(exc)}
         (work / "result.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
         launch(app / updater.EXE_NAME)
-        return result
+    else:
+        # 새 프로세스를 시작하기 전에는 백업 정리를 허용하는 성공 기록을 남기지 않는다.
+        # 기록 자체가 실패해도 이미 실행 중인 파일은 교체하지 않는다.
+        (work / "result.json").write_text(json.dumps(result), encoding="utf-8")
+    return result
 
 
 def main(argv: list[str]) -> int:
